@@ -1,0 +1,104 @@
+version: '3.8'
+
+services:
+  minio:
+    image: minio/minio:latest
+    container_name: photovault-minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_password
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    secrets:
+      - minio_user
+      - minio_password
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # One-shot init job to create buckets, enable versioning, and import lifecycle policy
+  minio-mc:
+    image: minio/mc:latest
+    container_name: photovault-minio-mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      '
+      set -e;
+      mc alias set local http://minio:9000 $(cat /run/secrets/minio_user) $(cat /run/secrets/minio_password);
+      mc mb --ignore-existing local/photos;
+      mc mb --ignore-existing local/thumbnails;
+      mc version enable local/photos;
+      echo "{"Rules":[{"ID":"DeleteOldVersions","Status":"Enabled","Expiration":{"Days":30,"ExpiredObjectDeleteMarker":true}}]}" > /tmp/lifecycle.json;
+      mc ilm import local/photos < /tmp/lifecycle.json;
+      echo "MinIO initialized";
+      '
+    secrets:
+      - minio_user
+      - minio_password
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: photovault-db
+    environment:
+      POSTGRES_USER_FILE: /run/secrets/db_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_DB: photovault
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    secrets:
+      - db_user
+      - db_password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $(cat /run/secrets/db_user) -d photovault"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    command: >
+      postgres
+      -c shared_preload_libraries=pg_stat_statements
+      -c log_statement=all
+
+  backup:
+    image: alpine:3.20
+    container_name: photovault-backup
+    depends_on:
+      - postgres
+      - minio
+    volumes:
+      - postgres_data:/data/postgres:ro
+      - minio_data:/data/minio:ro
+      - ./backups:/backups
+      - ./scripts/backup.sh:/backup.sh:ro
+    environment:
+      BACKUP_ENCRYPTION_KEY_FILE: /run/secrets/backup_key
+    secrets:
+      - backup_key
+    # Install gnupg once and run the backup loop
+    command: sh -c "apk add --no-cache gnupg >/dev/null && sh /backup.sh"
+
+volumes:
+  minio_data:
+  postgres_data:
+
+secrets:
+  minio_user:
+    file: ./secrets/minio_user.txt
+  minio_password:
+    file: ./secrets/minio_password.txt
+  db_user:
+    file: ./secrets/db_user.txt
+  db_password:
+    file: ./secrets/db_password.txt
+  backup_key:
+    file: ./secrets/backup_key.txt

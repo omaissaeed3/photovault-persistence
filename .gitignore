@@ -1,0 +1,10 @@
+secrets/
+*.env
+*.gpg
+backups/*.tar.gz
+backups/*.gpg
+data/
+.DS_Store
+.vscode/
+.idea/
+node_modules/
